@@ -613,7 +613,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
         if photoOutput.isContentAwareDistortionCorrectionEnabled {
-            settings.isContentAwareDistortionCorrectionEnabled = true
+            settings.isAutoContentAwareDistortionCorrectionEnabled = true
         }
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
