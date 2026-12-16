@@ -400,7 +400,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                     let sharpness = CHHapticEventParameter(parameterID: .hapticSharpness, value: 0.15)
                     let event = CHHapticEvent(eventType: .hapticTransient, parameters: [intensity, sharpness], relativeTime: 0)
                     let pattern = try CHHapticPattern(events: [event], parameters: [])
-                    let player = try self.hapticEngine?.makePlayer(withPattern: pattern)
+                    let player = try self.hapticEngine?.makePlayer(with: pattern)
                     try player?.start(atTime: 0)
                     return
                 } catch {}
