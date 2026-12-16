@@ -1,0 +1,49 @@
+name: Build SilentCam IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'cam-app/**'
+      - '.github/workflows/build-cam-ipa.yml'
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode Project
+        working-directory: cam-app
+        run: xcodegen generate
+
+      - name: Build Unsigned App
+        working-directory: cam-app
+        run: |
+          xcodebuild \
+            -project SilentCam.xcodeproj \
+            -scheme SilentCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Package IPA
+        working-directory: cam-app
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/SilentCam.app Payload/
+          zip -r SilentCam-unsigned.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SilentCam-iOS-IPA
+          path: cam-app/SilentCam-unsigned.ipa
