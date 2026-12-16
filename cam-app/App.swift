@@ -1,6 +1,7 @@
 import SwiftUI
 import AVFoundation
 import AVKit
+import CoreMedia
 import MediaPlayer
 import CoreHaptics
 import AudioToolbox
@@ -29,16 +30,12 @@ struct ContentView: View {
                 .frame(width: 40, height: 40)
                 .allowsHitTesting(false)
 
-            // دعم واجهة آبل الرسمية لأزرار الصوت/الكاميرا في iOS 17.2+
-            HardwareCaptureTriggerView {
-                engine.triggerFromHardwareButton()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .allowsHitTesting(false)
-
-            ThreeFingerHoldView {
-                engine.openSettings()
-            }
+            // يجمع إيماءة الـ 3 أصابع + واجهة آبل الرسمية لأزرار الصوت/الكاميرا (iOS 17.2+)
+            StealthInteractionView(
+                isCaptureActive: !engine.showSettings,
+                onThreeFingerHold: { engine.openSettings() },
+                onHardwareCapture: { engine.triggerFromHardwareButton() }
+            )
             .ignoresSafeArea()
         }
         .statusBarHidden(!engine.showSettings)
@@ -70,7 +67,30 @@ struct SettingsView: View {
                         .autocorrectionDisabled()
                 }
 
-                Section("قوة الهزة عند التقاط الصورة") {
+                Section("العدسة وجودة التصوير") {
+                    Picker("العدسة المستخدمة", selection: $engine.selectedLens) {
+                        Text("0.5x واسعة (الافتراضي)").tag("0.5x")
+                        Text("1x رئيسية").tag("1x")
+                    }
+                    .pickerStyle(.segmented)
+
+                    HStack {
+                        Text("قدرة عدسة 0.5x بجهازك")
+                        Spacer()
+                        Text(engine.ultraWideFocusStatus)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.trailing)
+                    }
+
+                    HStack {
+                        Text("دقة الإرسال")
+                        Spacer()
+                        Text("أصلية 100% + تصحيح أطراف")
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Section("قوة الهزة بعد اكتمال التقاط الصورة") {
                     Picker("مستوى الاهتزاز", selection: $engine.hapticLevel) {
                         Text("إيقاف").tag(0)
                         Text("خفيفة").tag(1)
@@ -85,14 +105,8 @@ struct SettingsView: View {
                     }
                 }
 
-                Section("إعدادات التشغيل والجودة") {
+                Section("إعدادات التشغيل") {
                     Toggle("نبض إبقاء البث حيًا (كل 45 ثانية)", isOn: $engine.keepAliveEnabled)
-                    HStack {
-                        Text("العدسة النشطة")
-                        Spacer()
-                        Text("0.5x Ultra-Wide (جودة أصلية)")
-                            .foregroundColor(.secondary)
-                    }
                 }
 
                 Section("حالة الجهاز الآن") {
@@ -124,8 +138,8 @@ struct SettingsView: View {
                     Button("اختبار الاتصال (إرسال رسالة تجربة)") {
                         engine.sendTestMessage()
                     }
-                    Button("تصوير وإرسال تجريبي (0.5x جودة أصلية)") {
-                        engine.captureUltraWide()
+                    Button("تصوير وإرسال تجريبي الآن (\(engine.selectedLens))") {
+                        engine.capturePhotoNow()
                     }
                     Button("مسح الطابور وتصفير العداد", role: .destructive) {
                         engine.clearQueueAndReset()
@@ -144,7 +158,7 @@ struct SettingsView: View {
                     .disabled(engine.botToken.trimmingCharacters(in: .whitespaces).isEmpty ||
                               engine.chatId.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: {
-                    Text("زر رفع الصوت (+) أو خفض الصوت (-) كلاهما يلتقط بـ 0.5x بالجودة الأصلية فوراً.\nللرجوع لهذه الشاشة من الوضع الأسود: المس الشاشة بـ 3 أصابع مطولاً لمدة ثانيتين.")
+                    Text("طريقة التصوير: اضغط (+) أو (-) وثبّت يدك لحظة حتى تشعر بالهزة.\nللرجوع لهذه الشاشة: المس الشاشة السوداء بـ 3 أصابع لمدة ثانيتين.")
                 }
             }
             .navigationTitle("إعدادات SilentCam")
@@ -153,13 +167,19 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Core Engine (0.5x Original Quality + Watchdog + Resilient Volume Trigger)
+// MARK: - Core Engine (Smart Focus Lock + Distortion Correction + Original Quality)
 final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     @Published var botToken: String {
         didSet { UserDefaults.standard.set(botToken, forKey: "sc_botToken") }
     }
     @Published var chatId: String {
         didSet { UserDefaults.standard.set(chatId, forKey: "sc_chatId") }
+    }
+    @Published var selectedLens: String {
+        didSet {
+            UserDefaults.standard.set(selectedLens, forKey: "sc_selectedLens")
+            reconfigureForSelectedLens()
+        }
     }
     @Published var hapticLevel: Int {
         didSet { UserDefaults.standard.set(hapticLevel, forKey: "sc_hapticLevel") }
@@ -173,6 +193,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     @Published var lastStatus: String = "جاهز"
     @Published var batteryPercent: Int = 100
     @Published var thermalLabel: String = "بارد"
+    @Published var ultraWideFocusStatus: String = "جاري الفحص..."
 
     weak var volumeView: MPVolumeView?
 
@@ -181,8 +202,10 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
 
     private let session = AVCaptureSession()
     private let photoOutput = AVCapturePhotoOutput()
+    private var activeDevice: AVCaptureDevice?
     private var isConfigured: Bool = false
     private var isCapturing: Bool = false
+    private var activeCaptureID = UUID()
     private var captureWatchdog: DispatchWorkItem?
     private var warmHoldWorkItem: DispatchWorkItem?
     private var activeLensTag: String = "0.5x"
@@ -215,6 +238,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         let ud = UserDefaults.standard
         self.botToken = ud.string(forKey: "sc_botToken") ?? ""
         self.chatId = ud.string(forKey: "sc_chatId") ?? ""
+        self.selectedLens = ud.string(forKey: "sc_selectedLens") ?? "0.5x"
         self.hapticLevel = ud.object(forKey: "sc_hapticLevel") == nil ? 4 : ud.integer(forKey: "sc_hapticLevel")
         self.keepAliveEnabled = ud.object(forKey: "sc_keepAlive") == nil ? true : ud.bool(forKey: "sc_keepAlive")
         super.init()
@@ -223,6 +247,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     func start() {
         UIDevice.current.isBatteryMonitoringEnabled = true
         updateTelemetry()
+        detectUltraWideCapability()
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleBatteryChange),
@@ -266,6 +291,19 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
     }
 
+    private func detectUltraWideCapability() {
+        if let uw = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) {
+            let hasAF = uw.isFocusModeSupported(.autoFocus) || uw.isFocusModeSupported(.continuousAutoFocus)
+            DispatchQueue.main.async {
+                self.ultraWideFocusStatus = hasAF ? "فوكس تلقائي ✅" : "فوكس ثابت ⚠️"
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.ultraWideFocusStatus = "غير متوفرة (تستخدم 1x)"
+            }
+        }
+    }
+
     @objc private func handleAppBecomeActive() {
         activateAudioSession()
         if !showSettings {
@@ -298,26 +336,25 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self.cameraQueue.async {
                 if self.configureSessionIfNeeded(), !self.session.isRunning {
                     self.session.startRunning()
-                    self.scheduleCameraSleep(after: 20.0)
+                    self.scheduleCameraSleep(after: 35.0)
                 }
             }
         }
     }
 
-    // MARK: - Unified Trigger (Debounce + Hardware Button Support)
+    // MARK: - Unified Hardware Trigger (iOS 17.2+ EventInteraction + Volume Fallback)
     func triggerFromHardwareButton() {
         guard !showSettings else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastTriggerTime) > 0.75 else {
+        guard now.timeIntervalSince(lastTriggerTime) > 0.70 else {
             resetVolumeToMiddle()
             return
         }
         lastTriggerTime = now
-        captureUltraWide()
+        capturePhotoNow()
         resetVolumeToMiddle()
     }
 
-    // MARK: - Resilient Volume Listener (Both + and - trigger 0.5x)
     private func activateAudioSession() {
         let audio = AVAudioSession.sharedInstance()
         do {
@@ -332,7 +369,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         lastKnownVolume = audio.outputVolume
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            self.resetVolumeToMiddle()
+            self.resetVolumeToMiddle(force: true)
         }
 
         volumeObservation?.invalidate()
@@ -351,8 +388,11 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
     }
 
-    private func resetVolumeToMiddle() {
+    private func resetVolumeToMiddle(force: Bool = false) {
         DispatchQueue.main.async {
+            let current = AVAudioSession.sharedInstance().outputVolume
+            guard force || abs(current - 0.5) > 0.02 else { return }
+
             self.isResettingVolume = true
             self.activateAudioSession()
             if let slider = self.findVolumeSlider() {
@@ -378,22 +418,39 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         return nil
     }
 
-    // MARK: - 0.5x Ultra-Wide Camera Engine (Original Quality + Watchdog)
-    func captureUltraWide() {
+    // MARK: - Smart Camera Engine (0.5x / 1x + Center Near Focus Lock + Distortion Correction)
+    private func reconfigureForSelectedLens() {
+        cameraQueue.async { [weak self] in
+            guard let self = self else { return }
+            let wasRunning = self.session.isRunning
+            if wasRunning { self.session.stopRunning() }
+            self.isConfigured = false
+            _ = self.configureSessionIfNeeded()
+            if wasRunning && !self.showSettings {
+                self.session.startRunning()
+                self.scheduleCameraSleep(after: 35.0)
+            }
+        }
+    }
+
+    func capturePhotoNow() {
         cameraQueue.async { [weak self] in
             guard let self = self, !self.isCapturing else { return }
             self.isCapturing = true
+            let captureToken = UUID()
+            self.activeCaptureID = captureToken
             self.warmHoldWorkItem?.cancel()
 
-            // مؤقت أمان لفك القفل تلقائياً خلال 3 ثوانٍ في حال حدوث أي مقاطعة من النظام
+            // مؤقت أمان لفك القفل تلقائياً إذا حدثت أي مقاطعة غير متوقعة من النظام
             self.captureWatchdog?.cancel()
             let watchdog = DispatchWorkItem { [weak self] in
-                self?.isCapturing = false
+                guard let self = self, self.activeCaptureID == captureToken else { return }
+                self.isCapturing = false
             }
             self.captureWatchdog = watchdog
-            self.cameraQueue.asyncAfter(deadline: .now() + 3.0, execute: watchdog)
+            self.cameraQueue.asyncAfter(deadline: .now() + 4.5, execute: watchdog)
 
-            guard self.configureSessionIfNeeded() else {
+            guard self.configureSessionIfNeeded(), let device = self.activeDevice else {
                 self.captureWatchdog?.cancel()
                 self.isCapturing = false
                 return
@@ -405,16 +462,78 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                 justStarted = true
             }
 
-            // فترة استقرار كافية للتعريض والتركيز بعد السكون البارد لمنع الصور السوداء
-            let settleDelay: TimeInterval = justStarted ? 0.85 : 0.06
-            self.cameraQueue.asyncAfter(deadline: .now() + settleDelay) {
-                self.fireShutter()
+            // توجيه الفوكس والتعريض لمنتصف الورقة بنطاق المسافات القريبة
+            self.requestCenterNearFocus(on: device)
+
+            // مهلة أولية لهدوء اليد بعد ضغط الزر + بدء تحرك محرك الفوكس فعلياً
+            let initialSettle: TimeInterval = justStarted ? 0.65 : 0.22
+            let focusDeadline = Date().addingTimeInterval(initialSettle + 1.0)
+
+            self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
+                self.waitForFocusAndFire(device: device, token: captureToken, deadline: focusDeadline)
+            }
+        }
+    }
+
+    private func requestCenterNearFocus(on device: AVCaptureDevice) {
+        let center = CGPoint(x: 0.5, y: 0.5)
+        do {
+            try device.lockForConfiguration()
+            if device.isAutoFocusRangeRestrictionSupported {
+                device.autoFocusRangeRestriction = .near
+            }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = center
+            }
+            if device.isFocusModeSupported(.autoFocus) {
+                device.focusMode = .autoFocus
+            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = center
+            }
+            if device.isExposureModeSupported(.continuousAutoExposure) {
+                device.exposureMode = .continuousAutoExposure
+            }
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    private func restoreContinuousFocus(on device: AVCaptureDevice?) {
+        guard let device = device else { return }
+        do {
+            try device.lockForConfiguration()
+            if device.isAutoFocusRangeRestrictionSupported {
+                device.autoFocusRangeRestriction = .near
+            }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
+            if device.isFocusModeSupported(.continuousAutoFocus) {
+                device.focusMode = .continuousAutoFocus
+            }
+            device.unlockForConfiguration()
+        } catch {}
+    }
+
+    private func waitForFocusAndFire(device: AVCaptureDevice, token: UUID, deadline: Date) {
+        guard self.activeCaptureID == token, self.isCapturing else { return }
+
+        let focusSettled = !device.isAdjustingFocus
+        let exposureSettled = !device.isAdjustingExposure
+
+        if (focusSettled && exposureSettled) || Date() >= deadline {
+            self.fireShutter()
+        } else {
+            self.cameraQueue.asyncAfter(deadline: .now() + 0.05) {
+                self.waitForFocusAndFire(device: device, token: token, deadline: deadline)
             }
         }
     }
 
     private func configureSessionIfNeeded() -> Bool {
-        if isConfigured && !session.inputs.isEmpty && !session.outputs.isEmpty {
+        if isConfigured && !session.inputs.isEmpty && !session.outputs.isEmpty && activeDevice != nil {
             return true
         }
 
@@ -424,16 +543,29 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         session.sessionPreset = .photo
         for input in session.inputs { session.removeInput(input) }
 
-        // إجبار اختيار العدسة فائقة الاتساع 0.5x أولاً
-        let chosenDevice = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
-            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        let chosenDevice: AVCaptureDevice?
+        if selectedLens == "1x" {
+            chosenDevice = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        } else {
+            chosenDevice = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        }
 
         guard let device = chosenDevice else { return false }
 
         do {
             try device.lockForConfiguration()
+            if device.isAutoFocusRangeRestrictionSupported {
+                device.autoFocusRangeRestriction = .near
+            }
+            if device.isFocusPointOfInterestSupported {
+                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
+            }
             if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
+            }
+            if device.isExposurePointOfInterestSupported {
+                device.exposurePointOfInterest = CGPoint(x: 0.5, y: 0.5)
             }
             if device.isExposureModeSupported(.continuousAutoExposure) {
                 device.exposureMode = .continuousAutoExposure
@@ -450,12 +582,25 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
 
         session.addInput(input)
+        activeDevice = device
         activeLensTag = (device.deviceType == .builtInUltraWideCamera) ? "0.5x" : "1x"
 
         if session.outputs.isEmpty && session.canAddOutput(photoOutput) {
             session.addOutput(photoOutput)
-            photoOutput.isHighResolutionCaptureEnabled = true
-            photoOutput.maxPhotoQualityPrioritization = .quality
+        }
+
+        // تفعيل أقصى دقة أصلية رسمية في iOS 16+ بدون تقييد
+        if let maxDim = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
+            Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
+        }) {
+            photoOutput.maxPhotoDimensions = maxDim
+        }
+
+        photoOutput.maxPhotoQualityPrioritization = .quality
+
+        // تفعيل تصحيح تشوّه أطراف العدسة الواسعة 0.5x لوضوح النص في الزوايا
+        if photoOutput.isContentAwareDistortionCorrectionSupported {
+            photoOutput.isContentAwareDistortionCorrectionEnabled = true
         }
 
         isConfigured = true
@@ -465,8 +610,11 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     private func fireShutter() {
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.flashMode = .off
-        settings.isHighResolutionPhotoEnabled = true
+        settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
+        if photoOutput.isContentAwareDistortionCorrectionEnabled {
+            settings.isContentAwareDistortionCorrectionEnabled = true
+        }
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -475,6 +623,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        // الهزة الفورية = انتهت اللقطة وحُفظت، يمكنك تحريك يدك للورقة التالية
         playCaptureHaptic(forceTest: false)
 
         if let data = photo.fileDataRepresentation() {
@@ -485,12 +634,14 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             guard let self = self else { return }
             self.captureWatchdog?.cancel()
             self.isCapturing = false
+            self.restoreContinuousFocus(on: self.activeDevice)
 
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical {
                 if self.session.isRunning { self.session.stopRunning() }
             } else {
-                self.scheduleCameraSleep(after: 20.0)
+                // إبقاء الكاميرا دافئة 35 ثانية لتصوير الأوراق المتتالية بسرعة وبدون انتظار
+                self.scheduleCameraSleep(after: 35.0)
             }
         }
     }
@@ -620,7 +771,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self.isUploading = true
             let filename = nextFile.lastPathComponent
 
-            // إرسال الملف الأصلي بالكامل دون أي ضغط أو تصغير مهما تكررت المحاولات
+            // إرسال الصورة الأصلية الكاملة بدون أي تصغير أو ضغط
             guard let imgData = try? Data(contentsOf: nextFile) else {
                 try? FileManager.default.removeItem(at: nextFile)
                 self.isUploading = false
@@ -636,7 +787,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             df.dateFormat = "HH:mm:ss"
             let timeStr = df.string(from: Date())
             let remaining = max(0, files.count - 1)
-            let caption = "#\(shotNum) | \(lens) | جودة أصلية | 🔋\(self.currentBattery())% | 🌡️\(self.currentThermalArabic()) | طابور: \(remaining) | \(timeStr)"
+            let caption = "#\(shotNum) | \(lens) | أصلية | 🔋\(self.currentBattery())% | 🌡️\(self.currentThermalArabic()) | طابور: \(remaining) | \(timeStr)"
 
             self.uploadDocument(token: token, chatId: chat, data: imgData, filename: "IMG_\(shotNum).jpg", caption: caption) { success in
                 self.uploadQueue.async {
@@ -666,7 +817,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         let boundary = "Boundary-\(UUID().uuidString)"
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 12
+        request.timeoutInterval = 14
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
         var body = Data()
@@ -685,8 +836,8 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         body.appendUTF8("\r\n--\(boundary)--\r\n")
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForRequest = 14
+        config.timeoutIntervalForResource = 30
         let urlSession = URLSession(configuration: config)
 
         urlSession.uploadTask(with: request, from: body) { respData, _, _ in
@@ -702,7 +853,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     }
 
     func sendTestMessage() {
-        sendTextAlert("✅ SilentCam متصل وجاهز | 🔋\(currentBattery())% | 🌡️\(currentThermalArabic())")
+        sendTextAlert("✅ SilentCam متصل وجاهز (\(selectedLens)) | 🔋\(currentBattery())% | 🌡️\(currentThermalArabic())")
     }
 
     private func sendTextAlert(_ text: String) {
@@ -799,44 +950,65 @@ struct HiddenVolumeView: UIViewRepresentable {
     }
 }
 
-struct HardwareCaptureTriggerView: UIViewRepresentable {
-    let onTrigger: () -> Void
-    func makeUIView(context: Context) -> UIView {
-        let view = UIView()
-        view.backgroundColor = .clear
-        view.isUserInteractionEnabled = false
-        if #available(iOS 17.2, *) {
-            let interaction = AVCaptureEventInteraction { event in
-                if event.phase == .began {
-                    onTrigger()
-                }
-            }
-            view.addInteraction(interaction)
-        }
-        return view
-    }
-    func updateUIView(_ uiView: UIView, context: Context) {}
-}
+struct StealthInteractionView: UIViewRepresentable {
+    let isCaptureActive: Bool
+    let onThreeFingerHold: () -> Void
+    let onHardwareCapture: () -> Void
 
-struct ThreeFingerHoldView: UIViewRepresentable {
-    let onTrigger: () -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(onTrigger: onTrigger) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onThreeFingerHold: onThreeFingerHold, onHardwareCapture: onHardwareCapture)
+    }
+
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         view.backgroundColor = .clear
-        let gesture = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handle(_:)))
+
+        let gesture = UILongPressGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleThreeFinger(_:))
+        )
         gesture.numberOfTouchesRequired = 3
         gesture.minimumPressDuration = 1.5
         view.addGestureRecognizer(gesture)
+
+        if #available(iOS 17.2, *) {
+            let interaction = AVCaptureEventInteraction { event in
+                if event.phase == .began {
+                    context.coordinator.onHardwareCapture()
+                }
+            }
+            interaction.isEnabled = isCaptureActive
+            view.addInteraction(interaction)
+            context.coordinator.captureInteraction = interaction
+        }
+
         return view
     }
-    func updateUIView(_ uiView: UIView, context: Context) {}
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.onThreeFingerHold = onThreeFingerHold
+        context.coordinator.onHardwareCapture = onHardwareCapture
+
+        if #available(iOS 17.2, *),
+           let interaction = context.coordinator.captureInteraction as? AVCaptureEventInteraction {
+            interaction.isEnabled = isCaptureActive
+        }
+    }
 
     final class Coordinator: NSObject {
-        let onTrigger: () -> Void
-        init(onTrigger: @escaping () -> Void) { self.onTrigger = onTrigger }
-        @objc func handle(_ sender: UILongPressGestureRecognizer) {
-            if sender.state == .began { onTrigger() }
+        var onThreeFingerHold: () -> Void
+        var onHardwareCapture: () -> Void
+        var captureInteraction: AnyObject?
+
+        init(onThreeFingerHold: @escaping () -> Void, onHardwareCapture: @escaping () -> Void) {
+            self.onThreeFingerHold = onThreeFingerHold
+            self.onHardwareCapture = onHardwareCapture
+        }
+
+        @objc func handleThreeFinger(_ sender: UILongPressGestureRecognizer) {
+            if sender.state == .began {
+                onThreeFingerHold()
+            }
         }
     }
 }
