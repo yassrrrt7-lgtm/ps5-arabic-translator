@@ -25,7 +25,7 @@ struct ContentView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // إبقاء عنصر الصوت داخل حدود الشاشة بشفافية شبه معدومة لضمان عمل UISlider في iOS
+            // إبقاء عنصر الصوت داخل حدود الشاشة بشفافية معترف بها في iOS مع ألوان شفافة بالكامل
             HiddenVolumeView(engine: engine)
                 .frame(width: 40, height: 40)
                 .allowsHitTesting(false)
@@ -167,7 +167,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Core Engine (Fast Shutter Haptic + Continuous Near Focus + Original Quality)
+// MARK: - Core Engine (Audited & Race-Free + Fast Haptic + Original Quality)
 final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     @Published var botToken: String {
         didSet { UserDefaults.standard.set(botToken, forKey: "sc_botToken") }
@@ -207,6 +207,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     private var isCapturing: Bool = false
     private var inFlightProcessingCount: Int = 0
     private var activeCaptureID = UUID()
+    private var activeShutterUniqueID: Int64?
     private var captureWatchdog: DispatchWorkItem?
     private var warmHoldWorkItem: DispatchWorkItem?
     private var activeLensTag: String = "0.5x"
@@ -270,6 +271,10 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self, selector: #selector(handleAudioRouteOrInterruption),
             name: AVAudioSession.interruptionNotification, object: nil
         )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleSessionRuntimeError),
+            name: AVCaptureSession.runtimeErrorNotification, object: session
+        )
 
         AVCaptureDevice.requestAccess(for: .video) { granted in
             if granted {
@@ -316,6 +321,30 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
             self.activateAudioSession()
             self.resetVolumeToMiddle()
+            self.prepareHaptics()
+        }
+    }
+
+    @objc private func handleSessionRuntimeError() {
+        cameraQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.captureWatchdog?.cancel()
+            self.isCapturing = false
+            self.activeShutterUniqueID = nil
+            self.isConfigured = false
+            if self.session.isRunning { self.session.stopRunning() }
+            if self.configureSessionIfNeeded() {
+                DispatchQueue.main.async {
+                    if !self.showSettings {
+                        self.cameraQueue.async {
+                            if !self.session.isRunning {
+                                self.session.startRunning()
+                                self.scheduleCameraSleep(after: 35.0)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -329,11 +358,14 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
 
     func enterStealthMode() {
         DispatchQueue.main.async {
-            self.savedBrightness = UIScreen.main.brightness
+            if UIScreen.main.brightness > 0.05 {
+                self.savedBrightness = UIScreen.main.brightness
+            }
             UIApplication.shared.isIdleTimerDisabled = true
             UIScreen.main.brightness = 0.0
             self.activateAudioSession()
             self.resetVolumeToMiddle()
+            self.processQueue()
             self.cameraQueue.async {
                 if self.configureSessionIfNeeded(), !self.session.isRunning {
                     self.session.startRunning()
@@ -343,17 +375,19 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
     }
 
-    // MARK: - Unified Hardware Trigger (iOS 17.2+ EventInteraction + Volume Fallback)
+    // MARK: - Thread-Safe Hardware Trigger (iOS 17.2+ EventInteraction + Volume Fallback)
     func triggerFromHardwareButton() {
-        guard !showSettings else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastTriggerTime) > 0.60 else {
-            resetVolumeToMiddle()
-            return
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, !self.showSettings else { return }
+            let now = Date()
+            guard now.timeIntervalSince(self.lastTriggerTime) > 0.60 else {
+                self.resetVolumeToMiddle()
+                return
+            }
+            self.lastTriggerTime = now
+            self.capturePhotoNow()
+            self.resetVolumeToMiddle()
         }
-        lastTriggerTime = now
-        capturePhotoNow()
-        resetVolumeToMiddle()
     }
 
     private func activateAudioSession() {
@@ -376,16 +410,18 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         volumeObservation?.invalidate()
         volumeObservation = audio.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let self = self, let newVal = change.newValue else { return }
-            guard !self.showSettings, !self.isResettingVolume else {
+            DispatchQueue.main.async {
+                guard !self.showSettings, !self.isResettingVolume else {
+                    self.lastKnownVolume = newVal
+                    return
+                }
+
+                let diff = abs(newVal - self.lastKnownVolume)
                 self.lastKnownVolume = newVal
-                return
+                guard diff > 0.005 else { return }
+
+                self.triggerFromHardwareButton()
             }
-
-            let diff = abs(newVal - self.lastKnownVolume)
-            self.lastKnownVolume = newVal
-            guard diff > 0.005 else { return }
-
-            self.triggerFromHardwareButton()
         }
     }
 
@@ -419,7 +455,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         return nil
     }
 
-    // MARK: - Fast Smart Camera Engine (0.5x / 1x + Instant Haptic on Shutter)
+    // MARK: - Race-Free Smart Camera Engine (0.5x / 1x + Instant Shutter Haptic)
     private func reconfigureForSelectedLens() {
         cameraQueue.async { [weak self] in
             guard let self = self else { return }
@@ -440,13 +476,15 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self.isCapturing = true
             let captureToken = UUID()
             self.activeCaptureID = captureToken
+            self.activeShutterUniqueID = nil
             self.warmHoldWorkItem?.cancel()
 
-            // مؤقت أمان لفك القفل تلقائياً إذا حدثت أي مقاطعة من النظام
+            // مؤقت أمان لفك القفل تلقائياً إذا حدثت أي مقاطعة غير متوقعة من النظام
             self.captureWatchdog?.cancel()
             let watchdog = DispatchWorkItem { [weak self] in
                 guard let self = self, self.activeCaptureID == captureToken else { return }
                 self.isCapturing = false
+                self.activeShutterUniqueID = nil
             }
             self.captureWatchdog = watchdog
             self.cameraQueue.asyncAfter(deadline: .now() + 3.5, execute: watchdog)
@@ -463,19 +501,18 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                 justStarted = true
             }
 
-            // الحفاظ على الفوكس المستمر المركّز على الورقة بدون إجبار العدسة على إعادة البحث من الصفر
             self.ensureCenterNearContinuousFocus(on: device)
 
             if justStarted {
                 // استيقاظ من السكون البارد: مهلة قصيرة لاستقرار الإضاءة والفوكس
-                let initialSettle: TimeInterval = 0.40
+                let initialSettle: TimeInterval = 0.42
                 let focusDeadline = Date().addingTimeInterval(initialSettle + 0.65)
                 self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
                     self.waitForFocusAndFire(device: device, token: captureToken, checkExposure: true, deadline: focusDeadline)
                 }
             } else {
-                // الكاميرا دافئة وجاهزة أصلاً: مهلة خفيفة لهدوء ضغطة الزر ثم التقاط فوري بمجرد ثبات الفوكس
-                let initialSettle: TimeInterval = 0.10
+                // الكاميرا دافئة وجاهزة أصلاً: مهلة 0.15 ثانية لامتصاص هزة ضغطة الزر ثم التقاط فوري
+                let initialSettle: TimeInterval = 0.15
                 let focusDeadline = Date().addingTimeInterval(initialSettle + 0.45)
                 self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
                     self.waitForFocusAndFire(device: device, token: captureToken, checkExposure: false, deadline: focusDeadline)
@@ -520,7 +557,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         let exposureSettled = !checkExposure || !device.isAdjustingExposure
 
         if (focusSettled && exposureSettled) || Date() >= deadline {
-            self.fireShutter()
+            self.fireShutter(token: token)
         } else {
             self.cameraQueue.asyncAfter(deadline: .now() + 0.04) {
                 self.waitForFocusAndFire(device: device, token: token, checkExposure: checkExposure, deadline: deadline)
@@ -585,7 +622,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             session.addOutput(photoOutput)
         }
 
-        // تفعيل أقصى دقة أصلية رسمية في iOS 16+ بدون تقييد
+        // تفعيل أقصى دقة أصلية رسمية في iOS 16+ للعدسة النشطة
         if let maxDim = device.activeFormat.supportedMaxPhotoDimensions.max(by: {
             Int64($0.width) * Int64($0.height) < Int64($1.width) * Int64($1.height)
         }) {
@@ -594,24 +631,34 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
 
         photoOutput.maxPhotoQualityPrioritization = .quality
 
-        // تفعيل تصحيح تشوّه أطراف العدسة الواسعة 0.5x لوضوح النص في الزوايا
-        if photoOutput.isContentAwareDistortionCorrectionSupported {
-            photoOutput.isContentAwareDistortionCorrectionEnabled = true
-        }
+        // ضبط تصحيح تشوّه الأطراف بما يتوافق مع العدسة النشطة فقط لمنع أي كراش عند التبديل لـ 1x
+        photoOutput.isContentAwareDistortionCorrectionEnabled = photoOutput.isContentAwareDistortionCorrectionSupported
 
         isConfigured = true
         return true
     }
 
-    private func fireShutter() {
+    private func fireShutter(token: UUID) {
+        guard self.activeCaptureID == token, self.isCapturing else { return }
+        guard self.session.isRunning,
+              let conn = self.photoOutput.connection(with: .video),
+              conn.isEnabled, conn.isActive else {
+            self.captureWatchdog?.cancel()
+            self.isCapturing = false
+            self.activeShutterUniqueID = nil
+            return
+        }
+
         let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg])
         settings.flashMode = .off
         settings.maxPhotoDimensions = photoOutput.maxPhotoDimensions
         settings.photoQualityPrioritization = .quality
-        if photoOutput.isContentAwareDistortionCorrectionEnabled {
+        if photoOutput.isContentAwareDistortionCorrectionSupported && photoOutput.isContentAwareDistortionCorrectionEnabled {
             settings.isAutoContentAwareDistortionCorrectionEnabled = true
         }
-        inFlightProcessingCount += 1
+
+        self.activeShutterUniqueID = settings.uniqueID
+        self.inFlightProcessingCount += 1
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -622,10 +669,14 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     // تُستدعى فور انتهاء التقاط الضوء في المستشعر — يمكنك تحريك يدك مباشرة بينما تكمل المعالجة في الخلفية
     func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         playCaptureHaptic(forceTest: false)
+        let uid = resolvedSettings.uniqueID
         cameraQueue.async { [weak self] in
             guard let self = self else { return }
-            self.captureWatchdog?.cancel()
-            self.isCapturing = false
+            if self.activeShutterUniqueID == uid {
+                self.captureWatchdog?.cancel()
+                self.isCapturing = false
+                self.activeShutterUniqueID = nil
+            }
         }
     }
 
@@ -636,13 +687,19 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     }
 
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        let uid = resolvedSettings.uniqueID
         cameraQueue.async { [weak self] in
             guard let self = self else { return }
             self.inFlightProcessingCount = max(0, self.inFlightProcessingCount - 1)
-            self.captureWatchdog?.cancel()
-            self.isCapturing = false
 
-            guard self.inFlightProcessingCount == 0 else { return }
+            // فك القفل فقط إذا كانت هذه هي نفس اللقطة النشطة ولم يُستدعَ didCapturePhotoFor بسبب خطأ
+            if self.activeShutterUniqueID == uid {
+                self.captureWatchdog?.cancel()
+                self.isCapturing = false
+                self.activeShutterUniqueID = nil
+            }
+
+            guard self.inFlightProcessingCount == 0, !self.isCapturing else { return }
 
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical {
@@ -666,8 +723,15 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     // MARK: - Adjustable Haptic Feedback (Levels 0 to 4)
     private func prepareHaptics() {
         guard CHHapticEngine.capabilitiesForHardware().supportsHaptics else { return }
-        hapticEngine = try? CHHapticEngine()
-        try? hapticEngine?.start()
+        DispatchQueue.main.async {
+            if self.hapticEngine == nil {
+                self.hapticEngine = try? CHHapticEngine()
+                self.hapticEngine?.resetHandler = { [weak self] in
+                    try? self?.hapticEngine?.start()
+                }
+            }
+            try? self.hapticEngine?.start()
+        }
     }
 
     func playCaptureHaptic(forceTest: Bool) {
@@ -717,7 +781,9 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                     let player = try self.hapticEngine?.makePlayer(with: pattern)
                     try player?.start(atTime: 0)
                     return
-                } catch {}
+                } catch {
+                    self.hapticEngine = nil
+                }
             }
 
             let style: UIImpactFeedbackGenerator.FeedbackStyle = (level >= 3) ? .heavy : .medium
@@ -726,7 +792,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
     }
 
-    // MARK: - Persistent Disk Queue (100% Original Quality Upload)
+    // MARK: - Persistent Disk Queue (100% Original Quality + 429 Rate-Limit Aware)
     private func savePhotoToQueue(data: Data, lens: String) {
         uploadQueue.async { [weak self] in
             guard let self = self else { return }
@@ -795,7 +861,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             let remaining = max(0, files.count - 1)
             let caption = "#\(shotNum) | \(lens) | أصلية | 🔋\(self.currentBattery())% | 🌡️\(self.currentThermalArabic()) | طابور: \(remaining) | \(timeStr)"
 
-            self.uploadDocument(token: token, chatId: chat, data: imgData, filename: "IMG_\(shotNum).jpg", caption: caption) { success in
+            self.uploadDocument(token: token, chatId: chat, data: imgData, filename: "IMG_\(shotNum).jpg", caption: caption) { success, retryAfter in
                 self.uploadQueue.async {
                     self.isUploading = false
                     if success {
@@ -804,8 +870,15 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                         DispatchQueue.main.async { self.lastStatus = "تم إرسال #\(shotNum) ✅" }
                         self.processQueue()
                     } else {
-                        DispatchQueue.main.async { self.lastStatus = "إعادة محاولة #\(shotNum)..." }
-                        self.uploadQueue.asyncAfter(deadline: .now() + 2.5) {
+                        let delay = retryAfter ?? 3.0
+                        DispatchQueue.main.async {
+                            if let wait = retryAfter {
+                                self.lastStatus = "انتظار تليجرام (\(Int(wait))ث) #\(shotNum)..."
+                            } else {
+                                self.lastStatus = "إعادة محاولة #\(shotNum)..."
+                            }
+                        }
+                        self.uploadQueue.asyncAfter(deadline: .now() + delay) {
                             self.processQueue()
                         }
                     }
@@ -814,16 +887,16 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         }
     }
 
-    private func uploadDocument(token: String, chatId: String, data: Data, filename: String, caption: String, completion: @escaping (Bool) -> Void) {
+    private func uploadDocument(token: String, chatId: String, data: Data, filename: String, caption: String, completion: @escaping (Bool, TimeInterval?) -> Void) {
         guard let url = URL(string: "https://api.telegram.org/bot\(token)/sendDocument") else {
-            completion(false)
+            completion(false, nil)
             return
         }
 
         let boundary = "Boundary-\(UUID().uuidString)"
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 14
+        request.timeoutInterval = 20
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
         var body = Data()
@@ -842,19 +915,31 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         body.appendUTF8("\r\n--\(boundary)--\r\n")
 
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 14
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 90
         let urlSession = URLSession(configuration: config)
 
         urlSession.uploadTask(with: request, from: body) { respData, _, _ in
             defer { urlSession.invalidateAndCancel() }
-            if let respData = respData,
-               let text = String(data: respData, encoding: .utf8),
-               text.contains("\"ok\":true") && text.contains("message_id") {
-                completion(true)
-            } else {
-                completion(false)
+            if let respData = respData {
+                if let text = String(data: respData, encoding: .utf8),
+                   text.contains("\"ok\":true") && text.contains("message_id") {
+                    completion(true, nil)
+                    return
+                }
+                if let json = try? JSONSerialization.jsonObject(with: respData) as? [String: Any],
+                   let code = json["error_code"] as? Int, code == 429,
+                   let params = json["parameters"] as? [String: Any] {
+                    if let wait = params["retry_after"] as? Double {
+                        completion(false, wait + 1.0)
+                        return
+                    } else if let waitInt = params["retry_after"] as? Int {
+                        completion(false, Double(waitInt) + 1.0)
+                        return
+                    }
+                }
             }
+            completion(false, nil)
         }.resume()
     }
 
@@ -870,7 +955,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 10
+        req.timeoutInterval = 12
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let payload: [String: Any] = ["chat_id": chat, "text": text]
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
@@ -946,8 +1031,15 @@ struct HiddenVolumeView: UIViewRepresentable {
     let engine: CamEngine
     func makeUIView(context: Context) -> MPVolumeView {
         let view = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 40, height: 40))
-        view.alpha = 0.001
+        view.alpha = 0.02
         view.isUserInteractionEnabled = false
+        for sub in view.subviews {
+            if let slider = sub as? UISlider {
+                slider.minimumTrackTintColor = .clear
+                slider.maximumTrackTintColor = .clear
+                slider.setThumbImage(UIImage(), for: .normal)
+            }
+        }
         engine.volumeView = view
         return view
     }
