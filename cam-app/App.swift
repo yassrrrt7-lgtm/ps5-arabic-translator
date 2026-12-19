@@ -85,12 +85,12 @@ struct SettingsView: View {
                     HStack {
                         Text("دقة الإرسال")
                         Spacer()
-                        Text("أصلية 100% + تصحيح أطراف")
+                        Text("أصلية 100% + هزة فورية")
                             .foregroundColor(.secondary)
                     }
                 }
 
-                Section("قوة الهزة بعد اكتمال التقاط الصورة") {
+                Section("قوة الهزة فور انتهاء اللقطة") {
                     Picker("مستوى الاهتزاز", selection: $engine.hapticLevel) {
                         Text("إيقاف").tag(0)
                         Text("خفيفة").tag(1)
@@ -158,7 +158,7 @@ struct SettingsView: View {
                     .disabled(engine.botToken.trimmingCharacters(in: .whitespaces).isEmpty ||
                               engine.chatId.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: {
-                    Text("طريقة التصوير: اضغط (+) أو (-) وثبّت يدك لحظة حتى تشعر بالهزة.\nللرجوع لهذه الشاشة: المس الشاشة السوداء بـ 3 أصابع لمدة ثانيتين.")
+                    Text("طريقة التصوير: اضغط (+) أو (-) وثبّت يدك لحظة قصيرة حتى تشعر بالهزة ثم حرّك يدك فوراً.\nللرجوع لهذه الشاشة: المس الشاشة السوداء بـ 3 أصابع لمدة ثانيتين.")
                 }
             }
             .navigationTitle("إعدادات SilentCam")
@@ -167,7 +167,7 @@ struct SettingsView: View {
     }
 }
 
-// MARK: - Core Engine (Smart Focus Lock + Distortion Correction + Original Quality)
+// MARK: - Core Engine (Fast Shutter Haptic + Continuous Near Focus + Original Quality)
 final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate {
     @Published var botToken: String {
         didSet { UserDefaults.standard.set(botToken, forKey: "sc_botToken") }
@@ -205,6 +205,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     private var activeDevice: AVCaptureDevice?
     private var isConfigured: Bool = false
     private var isCapturing: Bool = false
+    private var inFlightProcessingCount: Int = 0
     private var activeCaptureID = UUID()
     private var captureWatchdog: DispatchWorkItem?
     private var warmHoldWorkItem: DispatchWorkItem?
@@ -346,7 +347,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     func triggerFromHardwareButton() {
         guard !showSettings else { return }
         let now = Date()
-        guard now.timeIntervalSince(lastTriggerTime) > 0.70 else {
+        guard now.timeIntervalSince(lastTriggerTime) > 0.60 else {
             resetVolumeToMiddle()
             return
         }
@@ -418,7 +419,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         return nil
     }
 
-    // MARK: - Smart Camera Engine (0.5x / 1x + Center Near Focus Lock + Distortion Correction)
+    // MARK: - Fast Smart Camera Engine (0.5x / 1x + Instant Haptic on Shutter)
     private func reconfigureForSelectedLens() {
         cameraQueue.async { [weak self] in
             guard let self = self else { return }
@@ -441,14 +442,14 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self.activeCaptureID = captureToken
             self.warmHoldWorkItem?.cancel()
 
-            // مؤقت أمان لفك القفل تلقائياً إذا حدثت أي مقاطعة غير متوقعة من النظام
+            // مؤقت أمان لفك القفل تلقائياً إذا حدثت أي مقاطعة من النظام
             self.captureWatchdog?.cancel()
             let watchdog = DispatchWorkItem { [weak self] in
                 guard let self = self, self.activeCaptureID == captureToken else { return }
                 self.isCapturing = false
             }
             self.captureWatchdog = watchdog
-            self.cameraQueue.asyncAfter(deadline: .now() + 4.5, execute: watchdog)
+            self.cameraQueue.asyncAfter(deadline: .now() + 3.5, execute: watchdog)
 
             guard self.configureSessionIfNeeded(), let device = self.activeDevice else {
                 self.captureWatchdog?.cancel()
@@ -462,21 +463,35 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
                 justStarted = true
             }
 
-            // توجيه الفوكس والتعريض لمنتصف الورقة بنطاق المسافات القريبة
-            self.requestCenterNearFocus(on: device)
+            // الحفاظ على الفوكس المستمر المركّز على الورقة بدون إجبار العدسة على إعادة البحث من الصفر
+            self.ensureCenterNearContinuousFocus(on: device)
 
-            // مهلة أولية لهدوء اليد بعد ضغط الزر + بدء تحرك محرك الفوكس فعلياً
-            let initialSettle: TimeInterval = justStarted ? 0.65 : 0.22
-            let focusDeadline = Date().addingTimeInterval(initialSettle + 1.0)
-
-            self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
-                self.waitForFocusAndFire(device: device, token: captureToken, deadline: focusDeadline)
+            if justStarted {
+                // استيقاظ من السكون البارد: مهلة قصيرة لاستقرار الإضاءة والفوكس
+                let initialSettle: TimeInterval = 0.40
+                let focusDeadline = Date().addingTimeInterval(initialSettle + 0.65)
+                self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
+                    self.waitForFocusAndFire(device: device, token: captureToken, checkExposure: true, deadline: focusDeadline)
+                }
+            } else {
+                // الكاميرا دافئة وجاهزة أصلاً: مهلة خفيفة لهدوء ضغطة الزر ثم التقاط فوري بمجرد ثبات الفوكس
+                let initialSettle: TimeInterval = 0.10
+                let focusDeadline = Date().addingTimeInterval(initialSettle + 0.45)
+                self.cameraQueue.asyncAfter(deadline: .now() + initialSettle) {
+                    self.waitForFocusAndFire(device: device, token: captureToken, checkExposure: false, deadline: focusDeadline)
+                }
             }
         }
     }
 
-    private func requestCenterNearFocus(on device: AVCaptureDevice) {
+    private func ensureCenterNearContinuousFocus(on device: AVCaptureDevice) {
         let center = CGPoint(x: 0.5, y: 0.5)
+        let needsUpdate =
+            (device.isFocusModeSupported(.continuousAutoFocus) && device.focusMode != .continuousAutoFocus) ||
+            (device.isAutoFocusRangeRestrictionSupported && device.autoFocusRangeRestriction != .near)
+
+        guard needsUpdate else { return }
+
         do {
             try device.lockForConfiguration()
             if device.isAutoFocusRangeRestrictionSupported {
@@ -485,9 +500,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             if device.isFocusPointOfInterestSupported {
                 device.focusPointOfInterest = center
             }
-            if device.isFocusModeSupported(.autoFocus) {
-                device.focusMode = .autoFocus
-            } else if device.isFocusModeSupported(.continuousAutoFocus) {
+            if device.isFocusModeSupported(.continuousAutoFocus) {
                 device.focusMode = .continuousAutoFocus
             }
             if device.isExposurePointOfInterestSupported {
@@ -500,34 +513,17 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         } catch {}
     }
 
-    private func restoreContinuousFocus(on device: AVCaptureDevice?) {
-        guard let device = device else { return }
-        do {
-            try device.lockForConfiguration()
-            if device.isAutoFocusRangeRestrictionSupported {
-                device.autoFocusRangeRestriction = .near
-            }
-            if device.isFocusPointOfInterestSupported {
-                device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5)
-            }
-            if device.isFocusModeSupported(.continuousAutoFocus) {
-                device.focusMode = .continuousAutoFocus
-            }
-            device.unlockForConfiguration()
-        } catch {}
-    }
-
-    private func waitForFocusAndFire(device: AVCaptureDevice, token: UUID, deadline: Date) {
+    private func waitForFocusAndFire(device: AVCaptureDevice, token: UUID, checkExposure: Bool, deadline: Date) {
         guard self.activeCaptureID == token, self.isCapturing else { return }
 
         let focusSettled = !device.isAdjustingFocus
-        let exposureSettled = !device.isAdjustingExposure
+        let exposureSettled = !checkExposure || !device.isAdjustingExposure
 
         if (focusSettled && exposureSettled) || Date() >= deadline {
             self.fireShutter()
         } else {
-            self.cameraQueue.asyncAfter(deadline: .now() + 0.05) {
-                self.waitForFocusAndFire(device: device, token: token, deadline: deadline)
+            self.cameraQueue.asyncAfter(deadline: .now() + 0.04) {
+                self.waitForFocusAndFire(device: device, token: token, checkExposure: checkExposure, deadline: deadline)
             }
         }
     }
@@ -615,6 +611,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         if photoOutput.isContentAwareDistortionCorrectionEnabled {
             settings.isAutoContentAwareDistortionCorrectionEnabled = true
         }
+        inFlightProcessingCount += 1
         photoOutput.capturePhoto(with: settings, delegate: self)
     }
 
@@ -622,25 +619,35 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
         AudioServicesDisposeSystemSoundID(1108)
     }
 
-    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
-        // الهزة الفورية = انتهت اللقطة وحُفظت، يمكنك تحريك يدك للورقة التالية
+    // تُستدعى فور انتهاء التقاط الضوء في المستشعر — يمكنك تحريك يدك مباشرة بينما تكمل المعالجة في الخلفية
+    func photoOutput(_ output: AVCapturePhotoOutput, didCapturePhotoFor resolvedSettings: AVCaptureResolvedPhotoSettings) {
         playCaptureHaptic(forceTest: false)
-
-        if let data = photo.fileDataRepresentation() {
-            savePhotoToQueue(data: data, lens: activeLensTag)
-        }
-
         cameraQueue.async { [weak self] in
             guard let self = self else { return }
             self.captureWatchdog?.cancel()
             self.isCapturing = false
-            self.restoreContinuousFocus(on: self.activeDevice)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+        if let data = photo.fileDataRepresentation() {
+            savePhotoToQueue(data: data, lens: activeLensTag)
+        }
+    }
+
+    func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+        cameraQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.inFlightProcessingCount = max(0, self.inFlightProcessingCount - 1)
+            self.captureWatchdog?.cancel()
+            self.isCapturing = false
+
+            guard self.inFlightProcessingCount == 0 else { return }
 
             let thermal = ProcessInfo.processInfo.thermalState
             if thermal == .serious || thermal == .critical {
                 if self.session.isRunning { self.session.stopRunning() }
             } else {
-                // إبقاء الكاميرا دافئة 35 ثانية لتصوير الأوراق المتتالية بسرعة وبدون انتظار
                 self.scheduleCameraSleep(after: 35.0)
             }
         }
@@ -649,7 +656,7 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
     private func scheduleCameraSleep(after seconds: TimeInterval) {
         warmHoldWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.isCapturing else { return }
+            guard let self = self, !self.isCapturing, self.inFlightProcessingCount == 0 else { return }
             if self.session.isRunning { self.session.stopRunning() }
         }
         warmHoldWorkItem = work
@@ -771,7 +778,6 @@ final class CamEngine: NSObject, ObservableObject, AVCapturePhotoCaptureDelegate
             self.isUploading = true
             let filename = nextFile.lastPathComponent
 
-            // إرسال الصورة الأصلية الكاملة بدون أي تصغير أو ضغط
             guard let imgData = try? Data(contentsOf: nextFile) else {
                 try? FileManager.default.removeItem(at: nextFile)
                 self.isUploading = false
